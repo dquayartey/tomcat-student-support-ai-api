@@ -1,35 +1,72 @@
-name: Deploy Frontend Preview to GitHub Pages
+name: Deploy CampusAI
 
 on:
   push:
-    branches:
-      - main
+    branches: main
 
 permissions:
-  contents: read
-  pages: write
   id-token: write
-
-concurrency:
-  group: "pages"
-  cancel-in-progress: true
+  contents: read
 
 jobs:
-  deploy-pages:
-    name: Deploy to GitHub Pages
+  deploy:
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+    defaults:
+      run:
+        working-directory: backend
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-      - name: Setup GitHub Pages
-        uses: actions/configure-pages@v5
-      - name: Upload Pages Artifact
-        uses: actions/upload-pages-artifact@v3
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
         with:
-          path: 'frontend'
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4
+          python-version: '3.12'
+
+      - uses: aws-actions/setup-sam@v2
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: Debug repo structure
+        working-directory: .
+        run: ls -la
+
+      - name: Copy samconfig
+        run: cp samconfig.toml.example samconfig.toml
+
+      - run: sam build
+
+      - name: Deploy
+        run: |
+          sam deploy \
+            --no-confirm-changeset \
+            --no-fail-on-empty-changeset \
+            --parameter-overrides "GroqApiKey=${{ secrets.GROQ_API_KEY }}"
+
+      - name: Sync frontend to S3
+        working-directory: .
+        run: |
+          BUCKET=$(aws cloudformation describe-stacks \
+            --stack-name student-support-ai-system \
+            --query "Stacks[0].Outputs[?OutputKey=='FrontendS3Bucket'].OutputValue" \
+            --output text)
+          aws s3 cp frontend/index.html s3://$BUCKET/
+
+      - name: Invalidate CloudFront cache
+        working-directory: .
+        run: |
+          DISTRIBUTION_ID=$(aws cloudformation describe-stacks \
+            --stack-name student-support-ai-system \
+            --query "Stacks[0].Outputs[?OutputKey=='CloudFrontDistributionId'].OutputValue" \
+            --output text)
+          
+          if [ -z "$DISTRIBUTION_ID" ] || [ "$DISTRIBUTION_ID" == "None" ]; then
+            echo "Error: CloudFrontDistributionId not found in CloudFormation outputs."
+            exit 1
+          fi
+
+          aws cloudfront create-invalidation \
+            --distribution-id $DISTRIBUTION_ID \
+            --paths "/index.html"
